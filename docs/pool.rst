@@ -142,5 +142,7 @@ The basic usage is::
    .. method:: release(conn)
 
       Reverts connection *conn* to *free pool* for future recycling.
+      The session autocommit mode is restored to the pool's configured value
+      before the connection is handed out again.
 
       .. warning:: The method is not a :ref:`coroutine <coroutine>`.

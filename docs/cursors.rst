@@ -161,6 +161,14 @@ Cursor
         `INSERT` statements are optimized by batching the data, that is
         using the MySQL multiple rows syntax.
 
+        Batches are executed atomically. If the connection is already inside
+        a transaction, a savepoint is used so that a failure rolls back only
+        the ``executemany()`` work and preserves the enclosing transaction.
+        If a batch fails, the original database exception is raised with
+        ``rows_written``, ``failed_batch`` (zero-based), and
+        ``failed_batch_number`` (one-based) attributes describing how far the
+        operation got before it was rolled back.
+
         :param str  query: sql statement
         :param list args: tuple or list of arguments for sql query
 

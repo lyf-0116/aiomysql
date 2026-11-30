@@ -1,5 +1,5 @@
 import pytest
-from aiomysql import DictCursor
+from aiomysql import DictCursor, IntegrityError
 
 
 @pytest.fixture
@@ -188,3 +188,89 @@ async def test_bulk_insert_with_semicolon_at_the_end(cursor, table,
     assert cursor._last_executed == expected
     await cursor.execute('commit')
     await assert_records(data)
+
+
+@pytest.mark.run_loop
+async def test_bulk_insert_failure_is_atomic(cursor, table):
+    cursor.max_stmt_length = 1
+    data = [(0, "bob", 21, 123), (1, "jim", 56, 45),
+            (0, "duplicate", 1, 2), (2, "fred", 100, 180)]
+
+    with pytest.raises(IntegrityError) as excinfo:
+        await cursor.executemany(
+            "INSERT INTO bulkinsert (id, name, age, height) "
+            "VALUES (%s,%s,%s,%s)", data)
+
+    error = excinfo.value
+    assert error.rows_written == 2
+    assert error.failed_batch == 2
+    assert error.failed_batch_number == 3
+    assert error.failed_batch_size == 1
+    assert cursor.rowcount == 2
+
+    await cursor.execute('COMMIT')
+    await cursor.execute("SELECT id FROM bulkinsert")
+    assert await cursor.fetchall() == ()
+
+
+@pytest.mark.run_loop
+async def test_bulk_insert_failure_preserves_outer_transaction(cursor, table):
+    await cursor.execute('BEGIN')
+    await cursor.execute(
+        "INSERT INTO bulkinsert (id, name, age, height) "
+        "VALUES (99, 'outer', 1, 2)")
+    cursor.max_stmt_length = 1
+    data = [(0, "bob", 21, 123), (1, "jim", 56, 45),
+            (0, "duplicate", 1, 2)]
+
+    with pytest.raises(IntegrityError) as excinfo:
+        await cursor.executemany(
+            "INSERT INTO bulkinsert (id, name, age, height) "
+            "VALUES (%s,%s,%s,%s)", data)
+
+    assert excinfo.value.rows_written == 2
+    assert cursor.rowcount == 2
+    await cursor.execute(
+        "INSERT INTO bulkinsert (id, name, age, height) "
+        "VALUES (100, 'after', 1, 2)")
+    await cursor.execute('COMMIT')
+
+    await cursor.execute("SELECT id, name FROM bulkinsert")
+    assert await cursor.fetchall() == ((99, 'outer'), (100, 'after'))
+
+
+@pytest.mark.run_loop
+async def test_begin_inside_transaction_does_not_commit_outer_work(
+        connection, cursor, table):
+    await connection.begin()
+    await cursor.execute(
+        "INSERT INTO bulkinsert (id, name, age, height) "
+        "VALUES (99, 'outer', 1, 2)")
+
+    await connection.begin()
+    await connection.rollback()
+
+    await cursor.execute("SELECT id FROM bulkinsert")
+    assert await cursor.fetchall() == ()
+
+
+@pytest.mark.run_loop
+async def test_savepoint_rolls_back_only_nested_work(connection, cursor, table):
+    await connection.begin()
+    await cursor.execute(
+        "INSERT INTO bulkinsert (id, name, age, height) "
+        "VALUES (1, 'one', 1, 2)")
+    savepoint = await connection.savepoint()
+    await cursor.execute(
+        "INSERT INTO bulkinsert (id, name, age, height) "
+        "VALUES (2, 'two', 1, 2)")
+
+    await connection.rollback_to_savepoint(savepoint)
+    await connection.release_savepoint(savepoint)
+    await cursor.execute(
+        "INSERT INTO bulkinsert (id, name, age, height) "
+        "VALUES (3, 'three', 1, 2)")
+    await connection.commit()
+
+    await cursor.execute("SELECT id FROM bulkinsert ORDER BY id")
+    assert await cursor.fetchall() == ((1,), (3,))

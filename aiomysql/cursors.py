@@ -23,6 +23,26 @@ RE_INSERT_VALUES = re.compile(
     re.IGNORECASE | re.DOTALL)
 
 
+def _add_executemany_error_context(exc, rows_written, failed_batch,
+                                   failed_batch_size):
+    """Attach progress information to an executemany() failure."""
+    exc.rows_written = rows_written
+    exc.written_rows = rows_written
+    exc.rows_affected = rows_written
+    exc.rowcount = rows_written
+    exc.failed_batch = failed_batch
+    exc.batch_index = failed_batch
+    exc.failed_batch_index = failed_batch
+    exc.batches_completed = failed_batch
+    exc.failed_batch_number = failed_batch + 1
+    exc.failed_batch_size = failed_batch_size
+    if hasattr(exc, "add_note"):
+        exc.add_note(
+            "executemany() failed in batch %d after %d row(s) were affected; "
+            "the operation was rolled back"
+            % (failed_batch + 1, rows_written))
+
+
 class Cursor:
     """Cursor is used to interact with the database."""
 
@@ -262,6 +282,11 @@ class Cursor:
         INSERT or REPLACE statements are optimized by batching the data,
         that is using the MySQL multiple rows syntax.
 
+        Execution is atomic: an active enclosing transaction is protected
+        with a savepoint, while a new transaction is started when needed.
+        On failure the original exception is raised with ``rows_written`` and
+        ``failed_batch`` attributes describing the rolled-back attempt.
+
         :param query: `str`, sql statement
         :param args: ``tuple`` or ``list`` of arguments for sql query
         """
@@ -283,11 +308,47 @@ class Cursor:
                 self._get_db().encoding))
         else:
             rows = 0
-            for arg in args:
-                await self.execute(query, arg)
-                rows += self._rowcount
+            conn = self._get_db()
+            async with self._atomic_execution(conn):
+                for index, arg in enumerate(args):
+                    try:
+                        await self.execute(query, arg)
+                    except Exception as exc:
+                        _add_executemany_error_context(exc, rows, index, 1)
+                        self._rowcount = rows
+                        raise
+                    rows += self._rowcount
             self._rowcount = rows
         return self._rowcount
+
+    @contextlib.asynccontextmanager
+    async def _atomic_execution(self, conn):
+        """Keep a bulk execution atomic without committing outer work."""
+        savepoint = None
+        autocommit = conn.get_autocommit()
+        if conn.get_transaction_status():
+            savepoint = conn._next_savepoint_name("executemany")
+            await conn.savepoint(savepoint)
+        else:
+            await conn.begin()
+
+        try:
+            yield
+        except BaseException:
+            try:
+                if savepoint is None:
+                    await conn.rollback()
+                else:
+                    await conn.rollback_to_savepoint(savepoint)
+                    await conn.release_savepoint(savepoint)
+            except Exception:
+                conn.close()
+            raise
+        else:
+            if savepoint is not None:
+                await conn.release_savepoint(savepoint)
+            elif autocommit:
+                await conn.commit()
 
     async def _do_execute_many(self, prefix, values, postfix, args,
                                max_stmt_length, encoding):
@@ -304,19 +365,43 @@ class Cursor:
             v = v.encode(encoding, 'surrogateescape')
         sql += v
         rows = 0
-        for arg in args:
-            v = values % escape(arg, conn)
-            if isinstance(v, str):
-                v = v.encode(encoding, 'surrogateescape')
-            if len(sql) + len(v) + len(postfix) + 1 > max_stmt_length:
+        batch_index = 0
+        batch_size = 1
+        async with self._atomic_execution(conn):
+            for arg in args:
+                try:
+                    v = values % escape(arg, conn)
+                except Exception as exc:
+                    _add_executemany_error_context(
+                        exc, rows, batch_index, batch_size)
+                    self._rowcount = rows
+                    raise
+                if isinstance(v, str):
+                    v = v.encode(encoding, 'surrogateescape')
+                if len(sql) + len(v) + len(postfix) + 1 > max_stmt_length:
+                    try:
+                        r = await self.execute(sql + postfix)
+                    except Exception as exc:
+                        _add_executemany_error_context(
+                            exc, rows, batch_index, batch_size)
+                        self._rowcount = rows
+                        raise
+                    rows += r
+                    batch_index += 1
+                    batch_size = 1
+                    sql = bytearray(prefix)
+                else:
+                    sql += b','
+                    batch_size += 1
+                sql += v
+            try:
                 r = await self.execute(sql + postfix)
-                rows += r
-                sql = bytearray(prefix)
-            else:
-                sql += b','
-            sql += v
-        r = await self.execute(sql + postfix)
-        rows += r
+            except Exception as exc:
+                _add_executemany_error_context(
+                    exc, rows, batch_index, batch_size)
+                self._rowcount = rows
+                raise
+            rows += r
         self._rowcount = rows
         return rows
 

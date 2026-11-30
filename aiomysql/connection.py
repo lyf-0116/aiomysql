@@ -261,6 +261,7 @@ class Connection:
         self._result = None
         self._affected_rows = 0
         self.host_info = "Not connected"
+        self._savepoint_seq = 0
 
         #: specified autocommit mode. None means use server default.
         self.autocommit_mode = autocommit
@@ -385,7 +386,54 @@ class Connection:
 
     async def begin(self):
         """Begin transaction."""
+        if self.get_transaction_status():
+            return
         await self._execute_command(COMMAND.COM_QUERY, "BEGIN")
+        await self._read_ok_packet()
+
+    def _next_savepoint_name(self, prefix="aiomysql"):
+        self._savepoint_seq += 1
+        return "%s_savepoint_%d" % (prefix, self._savepoint_seq)
+
+    @staticmethod
+    def _quote_savepoint_name(name):
+        name = str(name)
+        if not name:
+            raise ValueError("Savepoint name must not be empty")
+        if name.isidentifier():
+            return name
+        return "`%s`" % name.replace("`", "``")
+
+    async def savepoint(self, name=None):
+        """Create a savepoint and return its name.
+
+        If no transaction is active, one is started first so that the
+        savepoint can be used reliably even when autocommit is enabled.
+        """
+        if name is None:
+            name = self._next_savepoint_name()
+        if not self.get_transaction_status():
+            await self.begin()
+        await self._execute_command(
+            COMMAND.COM_QUERY,
+            "SAVEPOINT %s" % self._quote_savepoint_name(name))
+        await self._read_ok_packet()
+        return name
+
+    async def rollback_to_savepoint(self, name):
+        """Roll back to a previously created savepoint."""
+        await self._execute_command(
+            COMMAND.COM_QUERY,
+            "ROLLBACK TO SAVEPOINT %s" % self._quote_savepoint_name(name))
+        await self._read_ok_packet()
+
+    rollback_savepoint = rollback_to_savepoint
+
+    async def release_savepoint(self, name):
+        """Release a previously created savepoint."""
+        await self._execute_command(
+            COMMAND.COM_QUERY,
+            "RELEASE SAVEPOINT %s" % self._quote_savepoint_name(name))
         await self._read_ok_packet()
 
     async def commit(self):

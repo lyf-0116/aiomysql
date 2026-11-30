@@ -50,6 +50,7 @@ class Pool(asyncio.AbstractServer):
         self._closed = False
         self._echo = echo
         self._recycle = pool_recycle
+        self._autocommit = kwargs.get("autocommit", False)
 
     @property
     def echo(self):
@@ -144,6 +145,26 @@ class Pool(asyncio.AbstractServer):
                     conn = self._free.popleft()
                     assert not conn.closed, conn
                     assert conn not in self._used, (conn, self._used)
+                    reset_task = getattr(
+                        conn, "_autocommit_reset_task", None)
+                    if reset_task is not None:
+                        try:
+                            await reset_task
+                        except asyncio.CancelledError:
+                            conn.close()
+                            raise
+                        conn._autocommit_reset_task = None
+                    if conn.closed:
+                        continue
+                    if self._needs_autocommit_reset(conn):
+                        try:
+                            await conn.autocommit(self._autocommit)
+                        except asyncio.CancelledError:
+                            conn.close()
+                            raise
+                        except Exception:
+                            conn.close()
+                            continue
                     self._used.add(conn)
                     return conn
                 else:
@@ -204,6 +225,29 @@ class Pool(asyncio.AbstractServer):
         async with self._cond:
             self._cond.notify()
 
+    def _needs_autocommit_reset(self, conn):
+        return (self._autocommit is not None and
+                conn.get_autocommit() != bool(self._autocommit))
+
+    def _discard_free_connection(self, conn):
+        try:
+            self._free.remove(conn)
+        except ValueError:
+            pass
+
+    async def _reset_autocommit(self, conn):
+        try:
+            await conn.autocommit(self._autocommit)
+        except asyncio.CancelledError:
+            conn.close()
+            self._discard_free_connection(conn)
+            raise
+        except Exception:
+            conn.close()
+            self._discard_free_connection(conn)
+        finally:
+            self._loop.create_task(self._wakeup())
+
     def release(self, conn):
         """Release free connection back to the connection pool.
 
@@ -217,17 +261,32 @@ class Pool(asyncio.AbstractServer):
             self._terminated.remove(conn)
             return fut
         assert conn in self._used, (conn, self._used)
-        self._used.remove(conn)
         if not conn.closed:
             in_trans = conn.get_transaction_status()
             if in_trans:
+                self._used.remove(conn)
                 conn.close()
                 return fut
+            if self._needs_autocommit_reset(conn):
+                if self._closing:
+                    self._used.remove(conn)
+                    conn.close()
+                    return fut
+                reset_task = self._loop.create_task(
+                    self._reset_autocommit(conn))
+                conn._autocommit_reset_task = reset_task
+                self._used.remove(conn)
+                self._free.append(conn)
+                self._loop.create_task(self._wakeup())
+                return reset_task
+            self._used.remove(conn)
             if self._closing:
                 conn.close()
             else:
                 self._free.append(conn)
             fut = self._loop.create_task(self._wakeup())
+        else:
+            self._used.remove(conn)
         return fut
 
     def __enter__(self):

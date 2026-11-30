@@ -148,7 +148,23 @@ Example::
 
    .. method:: begin()
 
-        A :ref:`coroutine <coroutine>` to begin transaction.
+        A :ref:`coroutine <coroutine>` to begin transaction. If a transaction
+        is already active, this is a no-op, so an enclosing transaction is
+        never implicitly committed.
+
+   .. method:: savepoint(name=None)
+
+        A :ref:`coroutine <coroutine>` that creates a savepoint and returns
+        its name. A name is generated when *name* is omitted. If no transaction
+        is active, one is started first.
+
+   .. method:: rollback_to_savepoint(name)
+
+        A :ref:`coroutine <coroutine>` that rolls back to the named savepoint.
+
+   .. method:: release_savepoint(name)
+
+        A :ref:`coroutine <coroutine>` that releases the named savepoint.
 
    .. method:: commit()
 

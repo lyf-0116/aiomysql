@@ -69,6 +69,45 @@ async def test_release_closed(pool_creator):
 
 
 @pytest.mark.run_loop
+async def test_release_resets_autocommit(pool_creator):
+    pool = await pool_creator(minsize=1, maxsize=1, autocommit=False)
+    conn = await pool.acquire()
+    await conn.autocommit(True)
+    assert conn.get_autocommit()
+
+    await pool.release(conn)
+    conn = await pool.acquire()
+    assert not conn.get_autocommit()
+    pool.release(conn)
+
+
+@pytest.mark.run_loop
+async def test_release_resets_autocommit_without_waiting(pool_creator):
+    pool = await pool_creator(minsize=1, maxsize=1, autocommit=False)
+    conn = await pool.acquire()
+    await conn.autocommit(True)
+
+    pool.release(conn)
+    assert pool.freesize == 1
+    conn = await asyncio.wait_for(pool.acquire(), timeout=1)
+    assert not conn.get_autocommit()
+    pool.release(conn)
+
+
+@pytest.mark.run_loop
+async def test_release_resets_autocommit_to_pool_default(pool_creator):
+    pool = await pool_creator(minsize=1, maxsize=1, autocommit=True)
+    conn = await pool.acquire()
+    await conn.autocommit(False)
+    assert not conn.get_autocommit()
+
+    await pool.release(conn)
+    conn = await pool.acquire()
+    assert conn.get_autocommit()
+    pool.release(conn)
+
+
+@pytest.mark.run_loop
 async def test_bad_context_manager_usage(pool_creator):
     pool = await pool_creator()
     with pytest.raises(RuntimeError):
