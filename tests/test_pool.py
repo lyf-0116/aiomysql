@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from aiomysql.connection import Connection
+from aiomysql.cursors import SSCursor
 from aiomysql.pool import Pool
 
 
@@ -231,6 +232,71 @@ async def test_release_with_invalid_status_wait_release(pool_creator):
     assert 9 == pool.freesize
     assert not pool._used
     assert conn.closed
+
+
+@pytest.mark.run_loop
+async def test_release_with_unfinished_sscursor(pool_creator):
+    pool = await pool_creator(minsize=10, maxsize=10)
+    conn = await pool.acquire()
+    assert 9 == pool.freesize
+    assert {conn} == pool._used
+
+    cur = await conn.cursor()
+    await cur.execute('DROP TABLE IF EXISTS pool_sscursor;')
+    await cur.execute('CREATE TABLE pool_sscursor (id INT)')
+    await cur.executemany(
+        'INSERT INTO pool_sscursor VALUES (%s)',
+        [(i,) for i in range(10)])
+    await cur.close()
+
+    ss_cur = await conn.cursor(SSCursor)
+    await ss_cur.execute('SELECT id FROM pool_sscursor')
+    # consume only the first row, leaving the streaming result unfinished
+    assert (0,) == await ss_cur.fetchone()
+
+    # the streaming result has no OK packet yet, so the transaction flag
+    # alone would miss the dirty session state
+    assert conn._result is not None
+    assert conn._result.unbuffered_active
+    assert conn.is_dirty()
+
+    pool.release(conn)
+    assert 9 == pool.freesize
+    assert not pool._used
+    assert conn.closed
+
+
+@pytest.mark.run_loop
+async def test_release_sscursor_keeps_clean_connection(pool_creator):
+    pool = await pool_creator(minsize=1, maxsize=1)
+    conn = await pool.acquire()
+    assert 0 == pool.freesize
+
+    cur = await conn.cursor()
+    await cur.execute('DROP TABLE IF EXISTS pool_sscursor;')
+    await cur.execute('CREATE TABLE pool_sscursor (id INT)')
+    await cur.executemany(
+        'INSERT INTO pool_sscursor VALUES (%s)',
+        [(i,) for i in range(10)])
+    await cur.close()
+
+    ss_cur = await conn.cursor(SSCursor)
+    await ss_cur.execute('SELECT id FROM pool_sscursor')
+    await ss_cur.fetchall()
+    # SSCursor only consumes the EOF packet on the next fetch, which flips
+    # unbuffered_active off
+    assert await ss_cur.fetchone() is None
+    # close any transaction the SELECT may have opened with autocommit off
+    await conn.commit()
+    assert not conn.is_dirty()
+
+    pool.release(conn)
+    assert 1 == pool.freesize
+    assert not conn.closed
+
+    reused = await pool.acquire()
+    assert reused is conn
+    pool.release(reused)
 
 
 @pytest.mark.run_loop

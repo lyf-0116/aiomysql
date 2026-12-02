@@ -6,6 +6,8 @@ import time
 import pytest
 from pymysql.err import ProgrammingError
 
+from aiomysql.cursors import SSCursor
+
 
 @pytest.fixture
 def datatype_table(loop, cursor, table_cleanup):
@@ -207,6 +209,37 @@ async def test_get_transaction_status(connection, cursor):
     # make sure that transaction flag is down
     transaction_flag = connection.get_transaction_status()
     assert not transaction_flag
+
+
+@pytest.mark.run_loop
+async def test_is_dirty(connection, cursor):
+    assert not connection.is_dirty()
+
+    await cursor.execute('DROP TABLE IF EXISTS is_dirty_tbl;')
+    await cursor.execute('CREATE TABLE is_dirty_tbl (id INT)')
+    await cursor.executemany(
+        'INSERT INTO is_dirty_tbl VALUES (%s)', [(i,) for i in range(5)])
+    await connection.commit()
+
+    # an open transaction makes the session dirty even outside a stream
+    await connection.begin()
+    assert connection.is_dirty()
+    await connection.rollback()
+    assert not connection.is_dirty()
+
+    ss_cursor = await connection.cursor(SSCursor)
+    await ss_cursor.execute('SELECT id FROM is_dirty_tbl')
+    # no OK/EOF packet has been consumed, so the session must be treated
+    # as dirty while the streaming result is active
+    assert connection.is_dirty()
+    await ss_cursor.fetchall()
+    assert await ss_cursor.fetchone() is None
+    # draining the EOF packet flips the streaming flag off; whether the
+    # read-only SELECT also opened a transaction is server dependent
+    assert not connection._result.unbuffered_active
+    await connection.rollback()
+    assert not connection.is_dirty()
+    await ss_cursor.close()
 
 
 @pytest.mark.run_loop

@@ -219,8 +219,12 @@ class Pool(asyncio.AbstractServer):
         assert conn in self._used, (conn, self._used)
         self._used.remove(conn)
         if not conn.closed:
-            in_trans = conn.get_transaction_status()
-            if in_trans:
+            # ``release`` is synchronous, so an open transaction cannot be
+            # rolled back here and an unfinished streaming result cannot be
+            # drained here. Such a connection still holds server-side state
+            # (row locks, unread packets), so closing it is the only way to
+            # keep it away from the next borrower.
+            if conn.is_dirty():
                 conn.close()
                 return fut
             if self._closing:

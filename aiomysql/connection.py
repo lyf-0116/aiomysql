@@ -1108,6 +1108,22 @@ class Connection:
     def get_transaction_status(self):
         return bool(self.server_status & SERVER_STATUS.SERVER_STATUS_IN_TRANS)
 
+    def is_dirty(self):
+        """Return ``True`` if the session is not safe to hand to another
+        caller.
+
+        The session is considered dirty while a transaction is open or
+        while an unbuffered (streaming) result set is still being read.
+        A streaming query only reports its final ``OK``/``EOF`` packet
+        after every row has been consumed, so
+        :meth:`get_transaction_status` alone cannot detect a connection
+        that still holds server-side locks and unread result rows.
+        """
+        if self.get_transaction_status():
+            return True
+        return (self._result is not None
+                and self._result.unbuffered_active)
+
     def get_server_info(self):
         return self.server_version
 
